@@ -48,7 +48,7 @@ jobs:
 
       - name: Check live server URL health
         env:
-          SERVER_URL: ${{ github.event.inputs.server_url || 'https://ais-pre-i554vvxtxnpuiq4exnal2i-243572886018.asia-east1.run.app' }}
+          SERVER_URL: ${{ github.event.inputs.server_url || 'https://mishkat-bd-8900.ai.studio' }}
         run: |
           STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 "$SERVER_URL" || echo "000")
           echo "Live server $SERVER_URL returned HTTP $STATUS"
@@ -64,7 +64,7 @@ jobs:
 
       - name: Inject live server URL into Capacitor config
         env:
-          SERVER_URL: ${{ github.event.inputs.server_url || 'https://ais-pre-i554vvxtxnpuiq4exnal2i-243572886018.asia-east1.run.app' }}
+          SERVER_URL: ${{ github.event.inputs.server_url || 'https://mishkat-bd-8900.ai.studio' }}
         run: |
           node -e "
             const fs = require('fs');

@@ -4,6 +4,7 @@
   "webDir": "dist",
   "bundledWebRuntime": false,
   "server": {
+    "url": "https://mishkat-bd-8900.ai.studio",
     "androidScheme": "https",
     "cleartext": false,
     "allowNavigation": ["*"]
