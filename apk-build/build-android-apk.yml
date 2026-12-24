@@ -1,4 +1,4 @@
-name: Build MISKAT WIRE APK v2
+name: Build MISKAT WIRE APK v3
 
 on:
   push:
@@ -100,7 +100,7 @@ jobs:
             echo "No GOOGLE_SERVICES_JSON secret set (skipping optional FCM config)"
           fi
 
-      - name: Patch Android v2.0 (notifications, PiP, retry screen, foreground call service)
+      - name: Patch Android v3.0 (calls, audio routing, WebRTC perms, back button, PiP, foreground service)
         env:
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
         run: node apk-build/patch-android.mjs
@@ -132,12 +132,12 @@ jobs:
       - name: Rename APK output
         run: |
           mkdir -p apk-out
-          cp android/app/build/outputs/apk/debug/app-debug.apk apk-out/MISKAT-WIRE-v2.apk
-          ls -lh apk-out/MISKAT-WIRE-v2.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk apk-out/MISKAT-WIRE-v3.apk
+          ls -lh apk-out/MISKAT-WIRE-v3.apk
 
-      - name: Upload MISKAT-WIRE-v2.apk artifact
+      - name: Upload MISKAT-WIRE-v3.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MISKAT-WIRE-v2-APK
-          path: apk-out/MISKAT-WIRE-v2.apk
+          name: MISKAT-WIRE-v3-APK
+          path: apk-out/MISKAT-WIRE-v3.apk
           retention-days: 30

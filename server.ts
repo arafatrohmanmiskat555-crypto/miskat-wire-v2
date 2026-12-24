@@ -317,6 +317,70 @@ interface ActiveCallState {
 const activeCalls = new Map<string, ActiveCallState>();
 const pendingCallDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+interface QueuedCallSignal {
+  type: string;
+  callId: string;
+  fromUserId: string;
+  payload?: unknown;
+  sharing?: boolean;
+  createdAt: number;
+}
+const pendingCallSignals = new Map<string, QueuedCallSignal[]>();
+
+function deliverOrQueueCallSignal(toUserId: string, signal: QueuedCallSignal): boolean {
+  const delivered = sendToUser(toUserId, {
+    type: signal.type,
+    callId: signal.callId,
+    fromUserId: signal.fromUserId,
+    payload: signal.payload,
+    sharing: Boolean(signal.sharing),
+  });
+  if (!delivered) {
+    const key = `${signal.callId}:${toUserId}`;
+    const existing = (pendingCallSignals.get(key) || []).filter(
+      (s) => Date.now() - s.createdAt < 45_000,
+    );
+    // Keep only the latest offer/answer per call while preserving up to 40 ICE candidates
+    if (signal.type === 'call:offer' || signal.type === 'call:answer') {
+      const filtered = existing.filter((s) => s.type !== signal.type);
+      filtered.push(signal);
+      pendingCallSignals.set(key, filtered);
+    } else if (existing.length < 60) {
+      existing.push(signal);
+      pendingCallSignals.set(key, existing);
+    }
+  }
+  return delivered;
+}
+
+function flushQueuedCallSignalsForUser(userId: string, ws?: WebSocket): void {
+  const suffix = `:${userId}`;
+  const now = Date.now();
+  for (const [key, list] of pendingCallSignals.entries()) {
+    if (!key.endsWith(suffix)) continue;
+    const valid = list.filter((s) => now - s.createdAt < 45_000);
+    for (const sig of valid) {
+      const packet = {
+        type: sig.type,
+        callId: sig.callId,
+        fromUserId: sig.fromUserId,
+        payload: sig.payload,
+        sharing: Boolean(sig.sharing),
+      };
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify(packet));
+        } catch {
+          sendToUser(userId, packet);
+        }
+      } else {
+        sendToUser(userId, packet);
+      }
+    }
+    pendingCallSignals.delete(key);
+  }
+}
+
 function clearPendingCallTimersForUser(userId: string): void {
   const prefix = `:${userId}`;
   for (const [key, timer] of pendingCallDisconnectTimers.entries()) {
@@ -333,6 +397,11 @@ function clearPendingCallTimersForCall(callId: string): void {
     if (key.startsWith(prefix)) {
       clearTimeout(timer);
       pendingCallDisconnectTimers.delete(key);
+    }
+  }
+  for (const key of Array.from(pendingCallSignals.keys())) {
+    if (key.startsWith(prefix)) {
+      pendingCallSignals.delete(key);
     }
   }
 }
@@ -3224,6 +3293,67 @@ async function startServer(): Promise<void> {
     sendPushAvatarResponse(res, grp?.avatarUrl);
   });
 
+  // --- WebRTC ICE (STUN + TURN) Servers for reliable cross-network Android calls ---
+  app.get('/api/rtc/ice-servers', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun3.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:global.stun.twilio.com:3478' },
+    ];
+
+    const customTurnUrls = (process.env.TURN_URLS || '')
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    const customTurnUser = (process.env.TURN_USERNAME || '').trim();
+    const customTurnPass = (process.env.TURN_CREDENTIAL || '').trim();
+
+    if (customTurnUrls.length > 0 && customTurnUser && customTurnPass) {
+      iceServers.push({
+        urls: customTurnUrls,
+        username: customTurnUser,
+        credential: customTurnPass,
+      });
+    } else {
+      // Built-in public Metered OpenRelay TURN fallback for symmetric 4G/carrier NAT traversal
+      iceServers.push(
+        {
+          urls: 'stun:stun.relay.metered.ca:80',
+        },
+        {
+          urls: 'turn:global.relay.metered.ca:80',
+          username: 'e8dd65b92c62d3e36cafb807',
+          credential: 'uWdWNXJjM6+5qC6q',
+        },
+        {
+          urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+          username: 'e8dd65b92c62d3e36cafb807',
+          credential: 'uWdWNXJjM6+5qC6q',
+        },
+        {
+          urls: 'turn:global.relay.metered.ca:443',
+          username: 'e8dd65b92c62d3e36cafb807',
+          credential: 'uWdWNXJjM6+5qC6q',
+        },
+        {
+          urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+          username: 'e8dd65b92c62d3e36cafb807',
+          credential: 'uWdWNXJjM6+5qC6q',
+        },
+      );
+    }
+
+    res.json({
+      iceServers,
+      iceCandidatePoolSize: 4,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    });
+  });
+
   // --- Calls History, Reliable Initiation & Call Links (#58–#69) ---
   app.get('/api/calls', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const calls = chatStore.getCallsForUser(req.user!.id);
@@ -3250,13 +3380,17 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'Call not found.' });
       return;
     }
+    const alreadyAccepted = Boolean(call.answeredAt);
     call.answeredAt = call.answeredAt || Date.now();
-    sendToUser(call.callerId, {
-      type: 'call:accepted',
-      callId,
-      byUserId: req.user!.id,
-    });
-    res.json({ ok: true });
+    // Only emit call:accepted once to avoid caller creating duplicate RTCPeerConnections
+    if (!alreadyAccepted) {
+      sendToUser(call.callerId, {
+        type: 'call:accepted',
+        callId,
+        byUserId: req.user!.id,
+      });
+    }
+    res.json({ ok: true, alreadyAccepted });
   });
 
   app.post('/api/calls/:callId/reject', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -3282,14 +3416,25 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid signal payload.' });
       return;
     }
-    const delivered = sendToUser(toUserId, {
+    const delivered = deliverOrQueueCallSignal(toUserId, {
       type,
       callId,
       fromUserId: req.user!.id,
       payload: req.body?.payload,
       sharing: Boolean(req.body?.sharing),
+      createdAt: Date.now(),
     });
-    res.json({ ok: true, delivered });
+    res.json({ ok: true, delivered, queued: !delivered });
+  });
+
+  app.get('/api/calls/:callId/signals', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const callId = String(req.params.callId || '');
+    const key = `${callId}:${req.user!.id}`;
+    const list = (pendingCallSignals.get(key) || []).filter(
+      (s) => Date.now() - s.createdAt < 45_000,
+    );
+    pendingCallSignals.delete(key);
+    res.json({ signals: list });
   });
 
   app.post('/api/calls/:callId/hangup', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -3756,6 +3901,9 @@ async function startServer(): Promise<void> {
         }
       }
 
+      // Deliver any SDP offer/answer/ICE candidates queued while this user was reconnecting
+      flushQueuedCallSignalsForUser(user.id, ws);
+
       for (const gCall of activeGroupCalls.values()) {
         if (gCall.initiatorId === user.id || gCall.participantIds.has(user.id)) continue;
         const grp = chatStore.getGroup(gCall.groupId);
@@ -3994,12 +4142,13 @@ async function startServer(): Promise<void> {
         const toUserId = typeof msg.toUserId === 'string' ? msg.toUserId : '';
         const callId = typeof msg.callId === 'string' ? msg.callId : '';
         if (!toUserId || !callId) return;
-        sendToUser(toUserId, {
+        deliverOrQueueCallSignal(toUserId, {
           type: eventType,
           callId,
           fromUserId: authedUserId,
           payload: msg.payload,
           sharing: Boolean(msg.sharing),
+          createdAt: Date.now(),
         });
         return;
       }
@@ -4008,12 +4157,15 @@ async function startServer(): Promise<void> {
         const callId = typeof msg.callId === 'string' ? msg.callId : '';
         const call = activeCalls.get(callId);
         if (!call || call.receiverId !== authedUserId) return;
-        call.answeredAt = Date.now();
-        sendToUser(call.callerId, {
-          type: 'call:accepted',
-          callId,
-          byUserId: authedUserId,
-        });
+        const alreadyAccepted = Boolean(call.answeredAt);
+        call.answeredAt = call.answeredAt || Date.now();
+        if (!alreadyAccepted) {
+          sendToUser(call.callerId, {
+            type: 'call:accepted',
+            callId,
+            byUserId: authedUserId,
+          });
+        }
         return;
       }
 

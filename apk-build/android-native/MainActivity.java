@@ -1,36 +1,62 @@
 package com.miskatwire.chat;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PictureInPictureParams;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.util.Rational;
+import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 
+import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.NonNull;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends BridgeActivity {
     private static final String DEFAULT_SERVER_URL = "https://mishkat-bd-8900.ai.studio";
+    private static final int REQ_CALL_PERMISSIONS = 4201;
+
     private volatile boolean isCallActive = false;
     private volatile String activeCallType = "audio";
     private volatile String activeCallName = "MISKAT WIRE";
+    private volatile boolean preferredSpeakerOn = true;
+
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private PermissionRequest pendingWebPermissionRequest;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         createNotificationChannels();
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -43,13 +69,54 @@ public class MainActivity extends BridgeActivity {
             );
         }
 
+        // Predictive & hardware Back button handler: delegates cleanly to JS before ever closing the app
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (MainActivity.this.bridge != null && MainActivity.this.bridge.getWebView() != null) {
+                    MainActivity.this.bridge.getWebView().evaluateJavascript(
+                        "(function(){try{return window.__mwHandleBack?window.__mwHandleBack():false;}catch(e){return false;}})()",
+                        value -> {
+                            if (!"true".equals(value)) {
+                                if (isCallActive) {
+                                    moveTaskToBack(true);
+                                } else {
+                                    finish();
+                                }
+                            }
+                        }
+                    );
+                } else if (isCallActive) {
+                    moveTaskToBack(true);
+                } else {
+                    finish();
+                }
+            }
+        });
+
         try {
             if (this.bridge != null && this.bridge.getWebView() != null) {
                 final WebView webView = this.bridge.getWebView();
                 final String rawUrl = this.bridge.getServerUrl();
                 final String targetUrl = (rawUrl != null && !rawUrl.isEmpty()) ? rawUrl : DEFAULT_SERVER_URL;
-                webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
+
+                WebSettings settings = webView.getSettings();
+                settings.setMediaPlaybackRequiresUserGesture(false);
+                settings.setJavaScriptEnabled(true);
+                settings.setDomStorageEnabled(true);
+                webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+
                 webView.addJavascriptInterface(new MiskatNativeBridge(), "MiskatNative");
+
+                // Subclass BridgeWebChromeClient so WebRTC getUserMedia (mic + camera) works reliably on all Android phones
+                webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+                    @Override
+                    public void onPermissionRequest(final PermissionRequest request) {
+                        if (request == null) return;
+                        runOnUiThread(() -> handleWebPermissionRequest(request));
+                    }
+                });
+
                 webView.setWebViewClient(new BridgeWebViewClient(this.bridge) {
                     @Override
                     public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
@@ -69,6 +136,202 @@ public class MainActivity extends BridgeActivity {
                 });
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    private void handleWebPermissionRequest(final PermissionRequest request) {
+        String[] resources = request.getResources();
+        if (resources == null || resources.length == 0) {
+            request.deny();
+            return;
+        }
+        List<String> missingAndroidPerms = new ArrayList<>();
+        for (String res : resources) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    missingAndroidPerms.add(Manifest.permission.RECORD_AUDIO);
+                }
+            } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    missingAndroidPerms.add(Manifest.permission.CAMERA);
+                }
+            }
+        }
+
+        if (missingAndroidPerms.isEmpty()) {
+            try {
+                request.grant(resources);
+            } catch (Exception ignored) {
+            }
+        } else {
+            pendingWebPermissionRequest = request;
+            ActivityCompat.requestPermissions(
+                this,
+                missingAndroidPerms.toArray(new String[0]),
+                REQ_CALL_PERMISSIONS
+            );
+        }
+    }
+
+    private void requestMissingCallPermissions(boolean needsVideo) {
+        List<String> perms = new ArrayList<>();
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            perms.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (needsVideo && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            perms.add(Manifest.permission.CAMERA);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.BLUETOOTH_CONNECT);
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+        }
+        if (!perms.isEmpty()) {
+            ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), REQ_CALL_PERMISSIONS);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CALL_PERMISSIONS && pendingWebPermissionRequest != null) {
+            final PermissionRequest pending = pendingWebPermissionRequest;
+            pendingWebPermissionRequest = null;
+            List<String> grantedResources = new ArrayList<>();
+            for (String res : pending.getResources()) {
+                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        grantedResources.add(res);
+                    }
+                } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        grantedResources.add(res);
+                    }
+                } else {
+                    grantedResources.add(res);
+                }
+            }
+            if (!grantedResources.isEmpty()) {
+                try {
+                    pending.grant(grantedResources.toArray(new String[0]));
+                } catch (Exception ignored) {
+                }
+            } else {
+                try {
+                    pending.deny();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void configureAudioForCall(boolean active, boolean speakerOn) {
+        if (audioManager == null) {
+            audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        }
+        if (audioManager == null) return;
+
+        try {
+            if (active) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                    audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(attrs)
+                        .setAcceptsDelayedFocusGain(false)
+                        .build();
+                    audioManager.requestAudioFocus(audioFocusRequest);
+                } else {
+                    audioManager.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+                }
+                audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                applyAudioRouting(speakerOn);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager.clearCommunicationDevice();
+                }
+                audioManager.setSpeakerphoneOn(false);
+                audioManager.setMode(AudioManager.MODE_NORMAL);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+                    audioManager.abandonAudioFocusRequest(audioFocusRequest);
+                    audioFocusRequest = null;
+                } else {
+                    audioManager.abandonAudioFocus(null);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void applyAudioRouting(boolean speakerOn) {
+        if (audioManager == null) return;
+        preferredSpeakerOn = speakerOn;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                List<AudioDeviceInfo> devices = audioManager.getAvailableCommunicationDevices();
+                AudioDeviceInfo btOrWired = null;
+                AudioDeviceInfo speakerDev = null;
+                AudioDeviceInfo earpieceDev = null;
+                for (AudioDeviceInfo dev : devices) {
+                    int type = dev.getType();
+                    if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                            || type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                            || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                            || type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                        btOrWired = dev;
+                    } else if (type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                        speakerDev = dev;
+                    } else if (type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                        earpieceDev = dev;
+                    }
+                }
+                // Always prefer connected Bluetooth/wired headset when user isn't explicitly forcing speaker
+                if (!speakerOn && btOrWired != null) {
+                    audioManager.setCommunicationDevice(btOrWired);
+                } else if (speakerOn && speakerDev != null) {
+                    audioManager.setCommunicationDevice(speakerDev);
+                } else if (btOrWired != null) {
+                    audioManager.setCommunicationDevice(btOrWired);
+                } else if (earpieceDev != null) {
+                    audioManager.setCommunicationDevice(earpieceDev);
+                }
+            } else {
+                audioManager.setSpeakerphoneOn(speakerOn);
+            }
+        } catch (Exception ignored) {
+            try {
+                audioManager.setSpeakerphoneOn(speakerOn);
+            } catch (Exception ignored2) {
+            }
+        }
+    }
+
+    private String detectAudioRouteName() {
+        if (audioManager == null) return preferredSpeakerOn ? "speaker" : "earpiece";
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                AudioDeviceInfo dev = audioManager.getCommunicationDevice();
+                if (dev != null) {
+                    int t = dev.getType();
+                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET) return "bluetooth";
+                    if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || t == AudioDeviceInfo.TYPE_USB_HEADSET) return "wired";
+                    if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return "speaker";
+                    if (t == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) return "earpiece";
+                }
+            }
+            return audioManager.isSpeakerphoneOn() ? "speaker" : "earpiece";
+        } catch (Exception ignored) {
+            return preferredSpeakerOn ? "speaker" : "earpiece";
         }
     }
 
@@ -138,6 +401,14 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    @Override
+    public void onDestroy() {
+        if (isCallActive) {
+            configureAudioForCall(false, false);
+        }
+        super.onDestroy();
+    }
+
     private void enterVideoPip() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
@@ -177,7 +448,36 @@ public class MainActivity extends BridgeActivity {
             isCallActive = active;
             activeCallType = callType != null ? callType : "audio";
             activeCallName = displayName != null ? displayName : "MISKAT WIRE";
-            runOnUiThread(() -> syncCallForegroundService(active, activeCallType, activeCallName));
+            runOnUiThread(() -> {
+                configureAudioForCall(active, preferredSpeakerOn);
+                syncCallForegroundService(active, activeCallType, activeCallName);
+            });
+        }
+
+        @JavascriptInterface
+        public void setSpeakerphone(boolean enabled) {
+            runOnUiThread(() -> applyAudioRouting(enabled));
+        }
+
+        @JavascriptInterface
+        public String getAudioRoute() {
+            return detectAudioRouteName();
+        }
+
+        @JavascriptInterface
+        public void ensureCallPermissions(boolean needsVideo) {
+            runOnUiThread(() -> requestMissingCallPermissions(needsVideo));
+        }
+
+        @JavascriptInterface
+        public void exitApp() {
+            runOnUiThread(() -> {
+                if (isCallActive) {
+                    moveTaskToBack(true);
+                } else {
+                    finish();
+                }
+            });
         }
 
         @JavascriptInterface

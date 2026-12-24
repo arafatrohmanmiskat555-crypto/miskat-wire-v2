@@ -31,16 +31,22 @@ declare global {
   interface Window {
     MiskatNative?: {
       setCallActive?: (active: boolean, callType: string, displayName: string) => void;
+      setSpeakerphone?: (enabled: boolean) => void;
+      ensureCallPermissions?: (needsVideo: boolean) => void;
+      getAudioRoute?: () => string;
       openBatterySettings?: () => void;
       openNotificationSettings?: () => void;
       enterPipNow?: () => void;
+      exitApp?: () => void;
     };
+    __mwHandleBack?: () => boolean;
   }
 }
 
 interface CallOverlayProps {
   phase: CallPhase;
   callType: 'audio' | 'video';
+  connectionState?: 'connecting' | 'connected' | 'reconnecting' | 'failed';
   peer: PublicUserView | null;
   groupTitle?: string | null;
   groupParticipants?: string[];
@@ -59,6 +65,7 @@ interface CallOverlayProps {
   onAccept: () => void;
   onReject: () => void;
   onHangup: () => void;
+  onRetryConnection?: () => void;
   onToggleMute: () => void;
   onToggleCamera: () => void;
   onSwitchCamera: () => void;
@@ -72,6 +79,7 @@ interface CallOverlayProps {
 export function CallOverlay({
   phase,
   callType,
+  connectionState = 'connected',
   peer,
   groupTitle,
   groupParticipants,
@@ -90,6 +98,7 @@ export function CallOverlay({
   onAccept,
   onReject,
   onHangup,
+  onRetryConnection,
   onToggleMute,
   onToggleCamera,
   onSwitchCamera,
@@ -126,7 +135,16 @@ export function CallOverlay({
   const hasVideo = callType === 'video' || isScreenSharing || isRemoteScreenSharing;
   const displayName = groupTitle || peer?.name || 'MISKAT WIRE';
 
-  // Reset PiP layout & notify native Android bridge (enables auto-PiP & call foreground service)
+  const [streamRev, setStreamRev] = useState(0);
+  const nativeCallActiveRef = useRef(false);
+  const hasRemoteVideoTrack = Boolean(
+    remoteStream?.getVideoTracks().some((t) => t.readyState !== 'ended'),
+  );
+  const hasLocalVideoTrack = Boolean(
+    localStream?.getVideoTracks().some((t) => t.readyState !== 'ended'),
+  );
+
+  // Reset PiP layout & keep native Android Foreground Call Service alive seamlessly across phase transitions
   useEffect(() => {
     if (phase === 'idle') {
       setIsVideoSwapped(false);
@@ -135,20 +153,72 @@ export function CallOverlay({
       setSwipeAnswerOffset(0);
       swipeAnswerStartYRef.current = null;
     }
+    const isActive =
+      phase === 'connected' || phase === 'calling' || phase === 'ringing' || phase === 'incoming';
     try {
-      const isActive = phase === 'connected' || phase === 'calling' || phase === 'ringing' || phase === 'incoming';
-      window.MiskatNative?.setCallActive?.(isActive, callType, displayName);
+      if (isActive) {
+        nativeCallActiveRef.current = true;
+        window.MiskatNative?.setCallActive?.(true, callType, displayName);
+      } else if (nativeCallActiveRef.current) {
+        nativeCallActiveRef.current = false;
+        window.MiskatNative?.setCallActive?.(false, callType, displayName);
+      }
     } catch {
       // Ignore non-native web browser
     }
+  }, [phase, callType, displayName]);
+
+  // Only stop native service on real unmount (never during calling -> connected phase transition!)
+  useEffect(() => {
     return () => {
-      try {
-        window.MiskatNative?.setCallActive?.(false, callType, displayName);
-      } catch {
-        // Ignore
+      if (nativeCallActiveRef.current) {
+        nativeCallActiveRef.current = false;
+        try {
+          window.MiskatNative?.setCallActive?.(false, 'audio', 'MISKAT WIRE');
+        } catch {
+          // Ignore
+        }
       }
     };
-  }, [phase, callType, displayName]);
+  }, []);
+
+  // Route hardware speakerphone/earpiece on native Android when speaker toggle changes
+  useEffect(() => {
+    if (phase !== 'connected' && phase !== 'calling' && phase !== 'ringing') return;
+    try {
+      window.MiskatNative?.setSpeakerphone?.(isSpeakerOn);
+    } catch {
+      // Ignore on web
+    }
+  }, [isSpeakerOn, phase]);
+
+  // Track-level listeners so video/audio immediately re-render when tracks arrive or unmute
+  useEffect(() => {
+    if (!remoteStream && !localStream) return;
+    const bump = () => setStreamRev((n) => n + 1);
+    const attachedTracks: MediaStreamTrack[] = [];
+    for (const s of [remoteStream, localStream]) {
+      if (!s) continue;
+      s.addEventListener('addtrack', bump);
+      s.addEventListener('removetrack', bump);
+      for (const t of s.getTracks()) {
+        t.addEventListener('unmute', bump);
+        t.addEventListener('ended', bump);
+        attachedTracks.push(t);
+      }
+    }
+    return () => {
+      for (const s of [remoteStream, localStream]) {
+        if (!s) continue;
+        s.removeEventListener('addtrack', bump);
+        s.removeEventListener('removetrack', bump);
+      }
+      for (const t of attachedTracks) {
+        t.removeEventListener('unmute', bump);
+        t.removeEventListener('ended', bump);
+      }
+    };
+  }, [remoteStream, localStream]);
 
   const pipWidthPx = pipSize === 'sm' ? 104 : pipSize === 'lg' ? 176 : 136;
   const pipHeightPx = Math.round((pipWidthPx * 4) / 3);
@@ -304,43 +374,49 @@ export function CallOverlay({
   }, [facingMode, isTorchOn, applyHardwareTorch]);
 
   useEffect(() => {
-    if (phase !== 'connected') {
-      setElapsedSeconds(0);
+    if (phase !== 'connected' || connectionState !== 'connected') {
+      if (phase !== 'connected') setElapsedSeconds(0);
       return;
     }
     const timer = window.setInterval(() => {
       setElapsedSeconds((s) => s + 1);
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [phase]);
+  }, [phase, connectionState]);
 
-  const attachStream = useCallback(
-    (el: HTMLVideoElement | null, stream: MediaStream | null, mute: boolean) => {
-      if (!el) return;
-      el.muted = mute;
-      el.playsInline = true;
-      el.autoplay = true;
-      if (stream) {
-        if (el.srcObject !== stream) {
-          el.srcObject = stream;
-        }
-        el.play().catch(() => {});
-      } else {
-        el.srcObject = null;
+  const attachStream = useCallback((el: HTMLVideoElement | null, stream: MediaStream | null) => {
+    if (!el) return;
+    // Always mute video elements; remoteAudioRef is the single persistent audio sink
+    // so Android WebView never plays duplicate audio or drops audio focus between tags.
+    el.muted = true;
+    el.playsInline = true;
+    el.autoplay = true;
+    if (stream) {
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
       }
-    },
-    [],
-  );
+      el.play().catch(() => {});
+    } else {
+      el.srcObject = null;
+    }
+  }, []);
 
-  const canSwap = hasVideo && phase === 'connected' && Boolean(remoteStream) && Boolean(localStream) && (!isCameraOff || isScreenSharing);
+  const canSwap =
+    hasVideo &&
+    phase === 'connected' &&
+    Boolean(remoteStream) &&
+    hasRemoteVideoTrack &&
+    Boolean(localStream) &&
+    hasLocalVideoTrack &&
+    (!isCameraOff || isScreenSharing);
   const showLocalInMain = canSwap && isVideoSwapped;
 
   useEffect(() => {
     const localEl = showLocalInMain ? remoteVideoRef.current : localVideoRef.current;
     const remoteEl = showLocalInMain ? localVideoRef.current : remoteVideoRef.current;
 
-    attachStream(localEl, localStream, true);
-    attachStream(remoteEl, remoteStream, false);
+    attachStream(localEl, localStream);
+    attachStream(remoteEl, remoteStream);
 
     if (remoteEl && remoteStream) {
       (remoteEl as HTMLVideoElement & { autoPictureInPicture?: boolean }).autoPictureInPicture =
@@ -349,11 +425,15 @@ export function CallOverlay({
 
     const aud = remoteAudioRef.current;
     if (aud && remoteStream) {
+      aud.muted = false;
       if (aud.srcObject !== remoteStream) {
         aud.srcObject = remoteStream;
       }
-      aud.volume = isSpeakerOn ? 1 : 0.45;
+      // On native Android, AudioManager routes speaker vs earpiece at full volume
+      aud.volume = window.MiskatNative?.setSpeakerphone ? 1 : isSpeakerOn ? 1 : 0.45;
       aud.play().catch(() => {});
+    } else if (aud && !remoteStream) {
+      aud.srcObject = null;
     }
   }, [
     attachStream,
@@ -366,6 +446,9 @@ export function CallOverlay({
     hasVideo,
     isMinimized,
     showLocalInMain,
+    streamRev,
+    hasRemoteVideoTrack,
+    hasLocalVideoTrack,
   ]);
 
   // Picture-in-Picture state listeners
@@ -547,7 +630,13 @@ export function CallOverlay({
         ? 'Ringing...'
         : phase === 'calling'
           ? 'Calling...'
-          : formatDuration(elapsedSeconds);
+          : connectionState === 'failed'
+            ? 'Connection lost'
+            : connectionState === 'reconnecting'
+              ? 'Weak network • Reconnecting...'
+              : connectionState === 'connecting'
+                ? 'Connecting...'
+                : formatDuration(elapsedSeconds);
 
   const canUsePip =
     hasVideo &&
@@ -565,10 +654,11 @@ export function CallOverlay({
       {isMinimized ? (
         <div className="mw-keep-dark fixed top-3 right-3 z-50 w-44 sm:w-52 rounded-2xl overflow-hidden bg-slate-900 text-white border border-emerald-500/50 shadow-2xl">
           <div className="relative h-28 bg-slate-950 flex flex-col items-center justify-center">
-            {hasVideo && remoteStream ? (
+            {hasVideo && remoteStream && hasRemoteVideoTrack ? (
               <video
                 ref={remoteVideoRef}
                 autoPlay
+                muted
                 playsInline
                 className={`w-full h-full ${isRemoteScreenSharing ? 'object-contain' : 'object-cover'}`}
               />
@@ -802,24 +892,30 @@ export function CallOverlay({
         </div>
       ) : (
         <div className="mw-keep-dark fixed inset-0 z-50 bg-slate-950/95 text-white flex flex-col justify-between p-5 sm:p-8 select-none">
-          {hasVideo && (showLocalInMain ? Boolean(localStream) : Boolean(remoteStream)) && (
-            <video
-              ref={remoteVideoRef}
-              autoPlay
-              muted={showLocalInMain}
-              playsInline
-              onLoadedMetadata={(e) => {
-                (e.currentTarget as HTMLVideoElement).play().catch(() => {});
-              }}
-              className={`absolute inset-0 w-full h-full ${
-                (!showLocalInMain && isRemoteScreenSharing)
-                  ? 'object-contain bg-black'
-                  : 'object-cover'
-              } ${
-                showLocalInMain && !isScreenSharing && facingMode === 'user' ? 'scale-x-[-1]' : ''
-              }`}
-            />
-          )}
+          {hasVideo &&
+            (showLocalInMain
+              ? Boolean(localStream) && hasLocalVideoTrack
+              : Boolean(remoteStream) && hasRemoteVideoTrack) && (
+              <video
+                ref={remoteVideoRef}
+                autoPlay
+                muted
+                playsInline
+                onLoadedMetadata={(e) => {
+                  (e.currentTarget as HTMLVideoElement).play().catch(() => {});
+                }}
+                onCanPlay={(e) => {
+                  (e.currentTarget as HTMLVideoElement).play().catch(() => {});
+                }}
+                className={`absolute inset-0 w-full h-full ${
+                  !showLocalInMain && isRemoteScreenSharing
+                    ? 'object-contain bg-black'
+                    : 'object-cover'
+                } ${
+                  showLocalInMain && !isScreenSharing && facingMode === 'user' ? 'scale-x-[-1]' : ''
+                }`}
+              />
+            )}
 
           <div className="absolute inset-0 bg-gradient-to-b from-slate-950/75 via-transparent to-slate-950/85 pointer-events-none" />
 
@@ -927,9 +1023,27 @@ export function CallOverlay({
                 {groupParticipants.length} participant(s) connected
               </p>
             )}
-            <p className="mt-3 text-sm font-medium font-mono-tabular text-emerald-300">
+            <p
+              className={`mt-3 text-sm font-medium font-mono-tabular ${
+                connectionState === 'failed'
+                  ? 'text-rose-300'
+                  : connectionState === 'reconnecting'
+                    ? 'text-amber-300'
+                    : 'text-emerald-300'
+              }`}
+            >
               {statusText}
             </p>
+            {phase === 'connected' && (connectionState === 'failed' || connectionState === 'reconnecting') && onRetryConnection && (
+              <button
+                type="button"
+                onClick={onRetryConnection}
+                className="mt-2 px-3.5 py-1.5 rounded-full bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Connection</span>
+              </button>
+            )}
             {(isScreenSharing || isRemoteScreenSharing) && (
               <div className="mt-2 px-3 py-1 rounded-full bg-sky-600/80 text-white text-xs font-semibold flex items-center gap-1.5">
                 <Monitor className="w-3.5 h-3.5" />
@@ -990,9 +1104,12 @@ export function CallOverlay({
                 <video
                   ref={localVideoRef}
                   autoPlay
-                  muted={!showLocalInMain}
+                  muted
                   playsInline
                   onLoadedMetadata={(e) => {
+                    (e.currentTarget as HTMLVideoElement).play().catch(() => {});
+                  }}
+                  onCanPlay={(e) => {
                     (e.currentTarget as HTMLVideoElement).play().catch(() => {});
                   }}
                   className={`w-full h-full object-cover ${

@@ -122,11 +122,37 @@ import {
   resolveAppSkin,
 } from './utils/themeSkin';
 
-const RTC_ICE_SERVERS: RTCConfiguration = {
+const DEFAULT_RTC_ICE_SERVERS: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.relay.metered.ca:80' },
+    {
+      urls: 'turn:global.relay.metered.ca:80',
+      username: 'e8dd65b92c62d3e36cafb807',
+      credential: 'uWdWNXJjM6+5qC6q',
+    },
+    {
+      urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+      username: 'e8dd65b92c62d3e36cafb807',
+      credential: 'uWdWNXJjM6+5qC6q',
+    },
+    {
+      urls: 'turn:global.relay.metered.ca:443',
+      username: 'e8dd65b92c62d3e36cafb807',
+      credential: 'uWdWNXJjM6+5qC6q',
+    },
+    {
+      urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+      username: 'e8dd65b92c62d3e36cafb807',
+      credential: 'uWdWNXJjM6+5qC6q',
+    },
   ],
+  iceCandidatePoolSize: 4,
+  bundlePolicy: 'max-bundle',
+  rtcpMuxPolicy: 'require',
 };
 
 type ChatFilter = 'all' | 'unread' | 'groups' | 'favorites' | 'archived' | 'starred';
@@ -330,6 +356,9 @@ export default function App() {
     fromUser: PublicUserView;
   } | null>(null);
   const [callMediaError, setCallMediaError] = useState<string | null>(null);
+  const [callConnectionState, setCallConnectionState] = useState<
+    'connecting' | 'connected' | 'reconnecting' | 'failed'
+  >('connecting');
 
   // Refs for stable WS & WebRTC access
   const wsRef = useRef<WebSocket | null>(null);
@@ -345,9 +374,13 @@ export default function App() {
   const isScreenSharingRef = useRef<boolean>(false);
   const facingModeRef = useRef<'user' | 'environment'>('user');
   const isCallMinimizedRef = useRef<boolean>(false);
+  const isMutedRef = useRef<boolean>(false);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const groupPeerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
+  const localMediaPromiseRef = useRef<Promise<MediaStream | null> | null>(null);
+  const offerCreatedForCallIdRef = useRef<string | null>(null);
+  const rtcConfigRef = useRef<RTCConfiguration>(DEFAULT_RTC_ICE_SERVERS);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const callTimeoutRef = useRef<number | null>(null);
   const iceRestartTimerRef = useRef<number | null>(null);
@@ -406,6 +439,28 @@ export default function App() {
   useEffect(() => {
     isCallMinimizedRef.current = isCallMinimized;
   }, [isCallMinimized]);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  // Fetch latest STUN/TURN ICE server configuration from backend (falls back to built-in TURN)
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    apiRequest<RTCConfiguration>('/api/rtc/ice-servers', { token })
+      .then((cfg) => {
+        if (!cancelled && cfg && Array.isArray(cfg.iceServers) && cfg.iceServers.length > 0) {
+          rtcConfigRef.current = cfg;
+        }
+      })
+      .catch(() => {
+        // Keep DEFAULT_RTC_ICE_SERVERS fallback
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
 
   useEffect(() => {
     conversationsRef.current = conversations;
@@ -1157,12 +1212,15 @@ export default function App() {
     }
     pendingIceRef.current = [];
     groupPendingIceRef.current = {};
+    localMediaPromiseRef.current = null;
+    offerCreatedForCallIdRef.current = null;
     callIdRef.current = null;
     callPeerRef.current = null;
     isGroupCallRef.current = false;
     setLocalStream(null);
     setRemoteStream(null);
     setCallPhase('idle');
+    setCallConnectionState('connecting');
     setCallPeer(null);
     setCallGroupTitle(null);
     setGroupCallParticipants([]);
@@ -1175,103 +1233,299 @@ export default function App() {
     setCallMediaError(null);
   }, []);
 
-  const triggerIceRestart = useCallback(
-    async (pc: RTCPeerConnection, targetUserId: string, activeCallId: string) => {
-      if (callPhaseRef.current !== 'connected') return;
-      if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+  const acquireCallMedia = useCallback(
+    async (
+      type: 'audio' | 'video',
+      preferredFacing: 'user' | 'environment',
+      lowData?: boolean,
+    ): Promise<{ stream: MediaStream | null; error: string | null }> => {
+      // Request native Android permissions upfront when running inside the APK
       try {
-        if (typeof pc.restartIce === 'function') {
-          pc.restartIce();
-        }
-        const offer = await pc.createOffer({ iceRestart: true });
-        await pc.setLocalDescription(offer);
-        wsRef.current.send(
-          JSON.stringify({
-            type: isGroupCallRef.current ? 'group-call:offer' : 'call:offer',
-            callId: activeCallId,
-            toUserId: targetUserId,
-            payload: offer,
-          }),
-        );
+        window.MiskatNative?.ensureCallPermissions?.(type === 'video');
       } catch {
-        // Ignore transient renegotiation failure; next resume/WS reconnect retries
+        // Ignore on web
+      }
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        return {
+          stream: null,
+          error: 'Microphone/Camera API unavailable. Please allow permissions in app settings.',
+        };
+      }
+
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      };
+
+      const attempts: MediaStreamConstraints[] =
+        type === 'video'
+          ? [
+              {
+                audio: audioConstraints,
+                video: {
+                  facingMode: { ideal: preferredFacing },
+                  width: { ideal: lowData ? 480 : 640 },
+                  height: { ideal: lowData ? 360 : 480 },
+                  frameRate: { ideal: lowData ? 15 : 24, max: 30 },
+                },
+              },
+              {
+                audio: audioConstraints,
+                video: { facingMode: { ideal: preferredFacing } },
+              },
+              { audio: audioConstraints, video: true },
+              { audio: audioConstraints, video: false },
+              { audio: true, video: false },
+            ]
+          : [
+              { audio: audioConstraints, video: false },
+              { audio: true, video: false },
+            ];
+
+      let lastErr: unknown = null;
+      for (const constraints of attempts) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia(constraints);
+          if (stream && stream.getTracks().length > 0) {
+            const gotVideo = stream.getVideoTracks().length > 0;
+            const errMsg =
+              type === 'video' && !gotVideo
+                ? 'Camera unavailable — connected with voice audio only.'
+                : null;
+            return { stream, error: errMsg };
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      const errName = (lastErr as { name?: string })?.name || '';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        return {
+          stream: null,
+          error: 'Microphone/Camera permission denied. Enable permissions in phone Settings → Apps → MISKAT WIRE.',
+        };
+      }
+      return {
+        stream: null,
+        error: 'Could not start microphone/camera on this device. Please retry.',
+      };
+    },
+    [],
+  );
+
+  const sendCallSignal = useCallback(
+    (
+      type: 'call:offer' | 'call:answer' | 'call:ice' | 'group-call:offer' | 'group-call:answer' | 'group-call:ice',
+      activeCallId: string,
+      targetUserId: string,
+      payload: unknown,
+    ) => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(
+            JSON.stringify({
+              type,
+              callId: activeCallId,
+              toUserId: targetUserId,
+              payload,
+            }),
+          );
+          return;
+        } catch {
+          // Fall through to HTTP backup
+        }
+      }
+      if (!type.startsWith('group-call:') && tokenRef.current) {
+        void apiRequest(`/api/calls/${encodeURIComponent(activeCallId)}/signal`, {
+          method: 'POST',
+          token: tokenRef.current,
+          body: { type, toUserId: targetUserId, payload },
+        }).catch(() => {});
       }
     },
     [],
   );
 
+  const triggerIceRestart = useCallback(
+    async (pc: RTCPeerConnection, targetUserId: string, activeCallId: string) => {
+      if (callPhaseRef.current !== 'connected') return;
+      try {
+        setCallConnectionState('reconnecting');
+        if (typeof pc.restartIce === 'function') {
+          pc.restartIce();
+        }
+        const offer = await pc.createOffer({ iceRestart: true });
+        await pc.setLocalDescription(offer);
+        sendCallSignal(
+          isGroupCallRef.current ? 'group-call:offer' : 'call:offer',
+          activeCallId,
+          targetUserId,
+          offer,
+        );
+      } catch {
+        // Ignore transient renegotiation failure; next resume/WS reconnect retries
+      }
+    },
+    [sendCallSignal],
+  );
+
+  const attachLocalTracksToPc = useCallback((pc: RTCPeerConnection, stream: MediaStream | null) => {
+    const existingSenders = pc.getSenders();
+    if (stream) {
+      stream.getTracks().forEach((track) => {
+        if (track.kind === 'audio') {
+          track.enabled = !isMutedRef.current;
+        } else if (track.kind === 'video') {
+          track.enabled = !isCameraOffRef.current || isScreenSharingRef.current;
+        }
+        const matchingSender = existingSenders.find((s) => s.track?.kind === track.kind);
+        if (matchingSender) {
+          void matchingSender.replaceTrack(track).catch(() => {});
+        } else {
+          pc.addTrack(track, stream);
+        }
+      });
+    }
+    // Always ensure sendrecv transceivers exist even if one side had temporary mic/cam delay
+    const hasAudioTransceiver = pc.getTransceivers().some((t) => {
+      const k = t.sender.track?.kind || t.receiver.track?.kind;
+      return k === 'audio';
+    });
+    if (!hasAudioTransceiver) {
+      try {
+        pc.addTransceiver('audio', { direction: 'sendrecv' });
+      } catch {
+        // Ignore
+      }
+    }
+    if (callTypeRef.current === 'video') {
+      const hasVideoTransceiver = pc.getTransceivers().some((t) => {
+        const k = t.sender.track?.kind || t.receiver.track?.kind;
+        return k === 'video';
+      });
+      if (!hasVideoTransceiver) {
+        try {
+          pc.addTransceiver('video', { direction: 'sendrecv' });
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }, []);
+
   const createPeerConnection = useCallback(
     (targetUserId: string, activeCallId: string) => {
-      const pc = new RTCPeerConnection(RTC_ICE_SERVERS);
-      const remote = new MediaStream();
-      setRemoteStream(remote);
-
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((track) => {
-          pc.addTrack(track, localStreamRef.current!);
-        });
+      const existingPc = isGroupCallRef.current
+        ? groupPeerConnectionsRef.current.get(targetUserId)
+        : pcRef.current;
+      if (existingPc && existingPc.signalingState !== 'closed' && existingPc.connectionState !== 'closed') {
+        if (localStreamRef.current) {
+          attachLocalTracksToPc(existingPc, localStreamRef.current);
+        }
+        return existingPc;
       }
 
-      pc.ontrack = (event) => {
-        const incomingTracks =
-          event.streams && event.streams[0]
-            ? event.streams[0].getTracks()
-            : event.track
-              ? [event.track]
-              : [];
+      const pc = new RTCPeerConnection(rtcConfigRef.current);
+      const remote = new MediaStream();
+      setRemoteStream(remote);
+      setCallConnectionState('connecting');
+
+      attachLocalTracksToPc(pc, localStreamRef.current);
+
+      const syncRemoteStream = (incomingTrack?: MediaStreamTrack, streamFromEvent?: MediaStream) => {
+        const incomingTracks = streamFromEvent
+          ? streamFromEvent.getTracks()
+          : incomingTrack
+            ? [incomingTrack]
+            : [];
         let changed = false;
         incomingTracks.forEach((track) => {
           if (!remote.getTracks().some((existing) => existing.id === track.id)) {
             remote.addTrack(track);
             changed = true;
           }
+          track.onunmute = () => {
+            setRemoteStream(new MediaStream(remote.getTracks()));
+          };
+          track.onended = () => {
+            setRemoteStream(new MediaStream(remote.getTracks()));
+          };
         });
         if (changed || incomingTracks.length > 0) {
           setRemoteStream(new MediaStream(remote.getTracks()));
         }
       };
 
+      pc.ontrack = (event) => {
+        syncRemoteStream(event.track, event.streams && event.streams[0]);
+      };
+
       pc.onicecandidate = (event) => {
         if (!event.candidate) return;
         const candidateJson = event.candidate.toJSON();
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(
-            JSON.stringify({
-              type: isGroupCallRef.current ? 'group-call:ice' : 'call:ice',
-              callId: activeCallId,
-              toUserId: targetUserId,
-              payload: candidateJson,
-            }),
-          );
-        } else if (!isGroupCallRef.current && tokenRef.current) {
-          void apiRequest(`/api/calls/${encodeURIComponent(activeCallId)}/signal`, {
-            method: 'POST',
-            token: tokenRef.current,
-            body: { type: 'call:ice', toUserId: targetUserId, payload: candidateJson },
-          }).catch(() => {});
-        }
+        sendCallSignal(
+          isGroupCallRef.current ? 'group-call:ice' : 'call:ice',
+          activeCallId,
+          targetUserId,
+          candidateJson,
+        );
       };
 
-      const scheduleRecovery = () => {
-        if (callPhaseRef.current !== 'connected') return;
-        const state = pc.iceConnectionState;
-        if (state === 'disconnected' || state === 'failed') {
-          if (iceRestartTimerRef.current) window.clearTimeout(iceRestartTimerRef.current);
-          iceRestartTimerRef.current = window.setTimeout(() => {
-            if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
-              void triggerIceRestart(pc, targetUserId, activeCallId);
-            }
-          }, 1800);
-        } else if (state === 'connected' || state === 'completed') {
+      const updateConnStatus = () => {
+        const iceState = pc.iceConnectionState;
+        const connState = pc.connectionState;
+        if (
+          iceState === 'connected' ||
+          iceState === 'completed' ||
+          connState === 'connected'
+        ) {
+          setCallConnectionState('connected');
           if (iceRestartTimerRef.current) {
             window.clearTimeout(iceRestartTimerRef.current);
             iceRestartTimerRef.current = null;
           }
+          return;
+        }
+        if (iceState === 'checking' || iceState === 'new' || connState === 'connecting') {
+          setCallConnectionState((prev) => (prev === 'connected' ? 'reconnecting' : 'connecting'));
+          return;
+        }
+        if (iceState === 'disconnected' || connState === 'disconnected') {
+          setCallConnectionState('reconnecting');
+          if (callPhaseRef.current === 'connected') {
+            if (iceRestartTimerRef.current) window.clearTimeout(iceRestartTimerRef.current);
+            iceRestartTimerRef.current = window.setTimeout(() => {
+              if (
+                pc.iceConnectionState === 'disconnected' ||
+                pc.iceConnectionState === 'failed'
+              ) {
+                void triggerIceRestart(pc, targetUserId, activeCallId);
+              }
+            }, 2200);
+          }
+          return;
+        }
+        if (iceState === 'failed' || connState === 'failed') {
+          setCallConnectionState('failed');
+          if (callPhaseRef.current === 'connected') {
+            if (iceRestartTimerRef.current) window.clearTimeout(iceRestartTimerRef.current);
+            iceRestartTimerRef.current = window.setTimeout(() => {
+              if (
+                pc.iceConnectionState === 'failed' ||
+                pc.connectionState === 'failed'
+              ) {
+                void triggerIceRestart(pc, targetUserId, activeCallId);
+              }
+            }, 1200);
+          }
         }
       };
 
-      pc.oniceconnectionstatechange = scheduleRecovery;
-      pc.onconnectionstatechange = scheduleRecovery;
+      pc.oniceconnectionstatechange = updateConnStatus;
+      pc.onconnectionstatechange = updateConnStatus;
 
       if (isGroupCallRef.current) {
         groupPeerConnectionsRef.current.set(targetUserId, pc);
@@ -1280,7 +1534,7 @@ export default function App() {
       }
       return pc;
     },
-    [triggerIceRestart],
+    [attachLocalTracksToPc, sendCallSignal, triggerIceRestart],
   );
 
   const persistUpdatedUserState = useCallback(
@@ -2015,26 +2269,28 @@ export default function App() {
           const peerId = callPeerRef.current?.id;
           const activeCallId = callIdRef.current;
           if (!peerId || !activeCallId) return;
+          // Idempotent guard: never destroy/recreate RTCPeerConnection on duplicate accepted events
+          if (offerCreatedForCallIdRef.current === activeCallId && pcRef.current) {
+            return;
+          }
+          offerCreatedForCallIdRef.current = activeCallId;
+
+          // Wait briefly for local mic/camera stream before creating SDP offer
+          if (!localStreamRef.current && localMediaPromiseRef.current) {
+            await Promise.race([
+              localMediaPromiseRef.current,
+              new Promise((r) => window.setTimeout(r, 3500)),
+            ]);
+          }
+          if (callIdRef.current !== activeCallId) return;
 
           const pc = createPeerConnection(peerId, activeCallId);
-          const offer = await pc.createOffer();
+          const offer = await pc.createOffer({
+            offerToReceiveAudio: true,
+            offerToReceiveVideo: callTypeRef.current === 'video',
+          });
           await pc.setLocalDescription(offer);
-          if (wsRef.current?.readyState === WebSocket.OPEN) {
-            wsRef.current.send(
-              JSON.stringify({
-                type: 'call:offer',
-                callId: activeCallId,
-                toUserId: peerId,
-                payload: offer,
-              }),
-            );
-          } else if (tokenRef.current) {
-            void apiRequest(`/api/calls/${encodeURIComponent(activeCallId)}/signal`, {
-              method: 'POST',
-              token: tokenRef.current,
-              body: { type: 'call:offer', toUserId: peerId, payload: offer },
-            }).catch(() => {});
-          }
+          sendCallSignal('call:offer', activeCallId, peerId, offer);
           return;
         }
 
@@ -2043,7 +2299,16 @@ export default function App() {
           const fromUserId = String(msg.fromUserId || '');
           const offer = msg.payload as RTCSessionDescriptionInit;
 
+          if (!localStreamRef.current && localMediaPromiseRef.current) {
+            await Promise.race([
+              localMediaPromiseRef.current,
+              new Promise((r) => window.setTimeout(r, 3500)),
+            ]);
+          }
+          if (callIdRef.current && callIdRef.current !== activeCallId) return;
+
           const pc = pcRef.current || createPeerConnection(fromUserId, activeCallId);
+          attachLocalTracksToPc(pc, localStreamRef.current);
           await pc.setRemoteDescription(new RTCSessionDescription(offer));
           for (const candidate of pendingIceRef.current) {
             await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
@@ -2051,29 +2316,14 @@ export default function App() {
           pendingIceRef.current = [];
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          if (wsRef.current?.readyState === WebSocket.OPEN) {
-            wsRef.current.send(
-              JSON.stringify({
-                type: 'call:answer',
-                callId: activeCallId,
-                toUserId: fromUserId,
-                payload: answer,
-              }),
-            );
-          } else if (tokenRef.current) {
-            void apiRequest(`/api/calls/${encodeURIComponent(activeCallId)}/signal`, {
-              method: 'POST',
-              token: tokenRef.current,
-              body: { type: 'call:answer', toUserId: fromUserId, payload: answer },
-            }).catch(() => {});
-          }
+          sendCallSignal('call:answer', activeCallId, fromUserId, answer);
           setCallPhase('connected');
           return;
         }
 
         if (type === 'call:answer') {
           const answer = msg.payload as RTCSessionDescriptionInit;
-          if (pcRef.current) {
+          if (pcRef.current && pcRef.current.signalingState !== 'stable') {
             await pcRef.current.setRemoteDescription(new RTCSessionDescription(answer));
             for (const candidate of pendingIceRef.current) {
               await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
@@ -2454,26 +2704,34 @@ export default function App() {
     callIdRef.current = newCallId;
     callPeerRef.current = peer;
     callTypeRef.current = type;
+    offerCreatedForCallIdRef.current = null;
     setCallPeer(peer);
     setCallGroupTitle(null);
     setCallType(type);
+    setIsSpeakerOn(true);
+    setCallConnectionState('connecting');
     setCallPhase('calling');
     setCallMediaError(null);
 
-    try {
-      const lowData = currentUser?.mediaPrefs.lowDataCalls;
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video:
-          type === 'video'
-            ? { facingMode, width: lowData ? 480 : 1280, height: lowData ? 360 : 720 }
-            : false,
-      });
-      localStreamRef.current = stream;
-      setLocalStream(stream);
-    } catch {
-      setCallMediaError('Camera/microphone permission unavailable.');
-    }
+    const lowData = currentUser?.mediaPrefs.lowDataCalls;
+    const mediaPromise = acquireCallMedia(type, facingModeRef.current, lowData).then((res) => {
+      if (callIdRef.current !== newCallId) {
+        res.stream?.getTracks().forEach((t) => t.stop());
+        return null;
+      }
+      if (res.stream) {
+        localStreamRef.current = res.stream;
+        setLocalStream(res.stream);
+        if (pcRef.current) {
+          attachLocalTracksToPc(pcRef.current, res.stream);
+        }
+      }
+      if (res.error) setCallMediaError(res.error);
+      return res.stream;
+    });
+    localMediaPromiseRef.current = mediaPromise;
+    await mediaPromise;
+    if (callIdRef.current !== newCallId) return;
 
     sendWs({
       type: 'call:start',
@@ -2540,19 +2798,21 @@ export default function App() {
     setCallGroupTitle(group.name);
     setGroupCallParticipants([currentUser?.name || 'You']);
     setCallType(type);
+    setIsSpeakerOn(true);
+    setCallConnectionState('connecting');
     setCallPhase('connected');
     setCallMediaError(null);
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: type === 'video',
-      });
-      localStreamRef.current = stream;
-      setLocalStream(stream);
-    } catch {
-      setCallMediaError('Microphone/camera permission unavailable.');
+    const mediaRes = await acquireCallMedia(type, facingModeRef.current, currentUser?.mediaPrefs.lowDataCalls);
+    if (callIdRef.current !== newCallId) {
+      mediaRes.stream?.getTracks().forEach((t) => t.stop());
+      return;
     }
+    if (mediaRes.stream) {
+      localStreamRef.current = mediaRes.stream;
+      setLocalStream(mediaRes.stream);
+    }
+    if (mediaRes.error) setCallMediaError(mediaRes.error);
 
     sendWs({
       type: 'group-call:start',
@@ -2568,20 +2828,31 @@ export default function App() {
     if (!activeCallId) return;
 
     soundController.stopRingtone();
-    try {
-      const lowData = currentUser?.mediaPrefs.lowDataCalls;
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video:
-          callTypeRef.current === 'video'
-            ? { facingMode, width: lowData ? 480 : 1280, height: lowData ? 360 : 720 }
-            : false,
-      });
-      localStreamRef.current = stream;
-      setLocalStream(stream);
-    } catch {
-      setCallMediaError('Could not access microphone/camera.');
-    }
+    setIsSpeakerOn(true);
+    setCallConnectionState('connecting');
+    setCallMediaError(null);
+
+    const lowData = currentUser?.mediaPrefs.lowDataCalls;
+    const mediaPromise = acquireCallMedia(callTypeRef.current, facingModeRef.current, lowData).then(
+      (res) => {
+        if (callIdRef.current !== activeCallId) {
+          res.stream?.getTracks().forEach((t) => t.stop());
+          return null;
+        }
+        if (res.stream) {
+          localStreamRef.current = res.stream;
+          setLocalStream(res.stream);
+          if (pcRef.current) {
+            attachLocalTracksToPc(pcRef.current, res.stream);
+          }
+        }
+        if (res.error) setCallMediaError(res.error);
+        return res.stream;
+      },
+    );
+    localMediaPromiseRef.current = mediaPromise;
+    await mediaPromise;
+    if (callIdRef.current !== activeCallId) return;
 
     if (isGroupCallRef.current) {
       setCallPhase('connected');
@@ -2592,7 +2863,9 @@ export default function App() {
     if (!peer) return;
     createPeerConnection(peer.id, activeCallId);
     setCallPhase('connected');
-    sendWs({ type: 'call:accept', callId: activeCallId, toUserId: peer.id });
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      sendWs({ type: 'call:accept', callId: activeCallId, toUserId: peer.id });
+    }
     if (token) {
       apiRequest(`/api/calls/${encodeURIComponent(activeCallId)}/accept`, {
         method: 'POST',
@@ -2665,7 +2938,7 @@ export default function App() {
       localStreamRef.current.removeTrack(oldTrack);
       oldTrack.stop();
     }
-    await new Promise((r) => window.setTimeout(r, 90));
+    await new Promise((r) => window.setTimeout(r, 120));
     try {
       let newCamStream: MediaStream;
       try {
@@ -2674,21 +2947,42 @@ export default function App() {
         });
       } catch {
         newCamStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: nextMode },
+          video: { facingMode: { ideal: nextMode } },
         });
       }
       const newTrack = newCamStream.getVideoTracks()[0];
       if (!newTrack) return;
+      newTrack.enabled = !isCameraOffRef.current;
       localStreamRef.current?.addTrack(newTrack);
       setLocalStream(localStreamRef.current ? new MediaStream(localStreamRef.current.getTracks()) : newCamStream);
       const sender = pcRef.current?.getSenders().find((s) => s.track?.kind === 'video');
-      if (sender) await sender.replaceTrack(newTrack);
+      if (sender) {
+        await sender.replaceTrack(newTrack);
+      } else if (pcRef.current && localStreamRef.current) {
+        pcRef.current.addTrack(newTrack, localStreamRef.current);
+      }
       for (const pc of groupPeerConnectionsRef.current.values()) {
         const gSender = pc.getSenders().find((s) => s.track?.kind === 'video');
         if (gSender) await gSender.replaceTrack(newTrack);
       }
     } catch {
       setFacingMode(prevMode);
+      // Try restoring previous camera so screen never stays stuck blank
+      try {
+        const fallbackCam = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: prevMode } },
+        });
+        const fbTrack = fallbackCam.getVideoTracks()[0];
+        if (fbTrack) {
+          fbTrack.enabled = !isCameraOffRef.current;
+          localStreamRef.current?.addTrack(fbTrack);
+          setLocalStream(localStreamRef.current ? new MediaStream(localStreamRef.current.getTracks()) : fallbackCam);
+          const sender = pcRef.current?.getSenders().find((s) => s.track?.kind === 'video');
+          if (sender) await sender.replaceTrack(fbTrack);
+        }
+      } catch {
+        // Ignore
+      }
       setCallMediaError('Secondary camera is not available on this device.');
     }
   }
@@ -3280,7 +3574,13 @@ export default function App() {
   }, [navStateSnapshot]);
 
   const handleHardwareBack = useCallback((): boolean => {
-    if (callPhaseRef.current === 'connected' && !isCallMinimizedRef.current) {
+    // Active call full-screen -> minimize to floating mini call window instead of dropping the call
+    if (
+      (callPhaseRef.current === 'connected' ||
+        callPhaseRef.current === 'calling' ||
+        callPhaseRef.current === 'ringing') &&
+      !isCallMinimizedRef.current
+    ) {
       setIsCallMinimized(true);
       return true;
     }
@@ -3383,6 +3683,11 @@ export default function App() {
       }
     };
     window.addEventListener('popstate', onPopState);
+    // Expose direct synchronous hook for native Android OnBackPressedCallback
+    window.__mwHandleBack = () => {
+      const handled = handleHardwareBack();
+      return handled || true;
+    };
 
     let capHandle: { remove?: () => void } | null = null;
     try {
@@ -3419,6 +3724,9 @@ export default function App() {
 
     return () => {
       window.removeEventListener('popstate', onPopState);
+      if (window.__mwHandleBack) {
+        delete window.__mwHandleBack;
+      }
       capHandle?.remove?.();
     };
   }, [handleHardwareBack]);
@@ -5762,6 +6070,7 @@ export default function App() {
       <CallOverlay
         phase={callPhase}
         callType={callType}
+        connectionState={callConnectionState}
         peer={callPeer}
         groupTitle={callGroupTitle}
         groupParticipants={groupCallParticipants}
@@ -5780,10 +6089,25 @@ export default function App() {
         onAccept={handleAcceptCall}
         onReject={handleRejectCall}
         onHangup={handleHangupCall}
+        onRetryConnection={() => {
+          if (pcRef.current && callPeerRef.current && callIdRef.current) {
+            void triggerIceRestart(pcRef.current, callPeerRef.current.id, callIdRef.current);
+          }
+        }}
         onToggleMute={handleToggleMute}
         onToggleCamera={handleToggleCamera}
         onSwitchCamera={handleSwitchCamera}
-        onToggleSpeaker={() => setIsSpeakerOn((s) => !s)}
+        onToggleSpeaker={() =>
+          setIsSpeakerOn((s) => {
+            const next = !s;
+            try {
+              window.MiskatNative?.setSpeakerphone?.(next);
+            } catch {
+              // Ignore on web
+            }
+            return next;
+          })
+        }
         onToggleScreenShare={handleToggleScreenShare}
         onAcceptWaitingCall={handleAcceptWaitingCall}
         onDeclineWaitingCall={handleDeclineWaitingCall}
@@ -5986,6 +6310,10 @@ export default function App() {
                 onClick={() => {
                   setExitConfirmOpen(false);
                   try {
+                    if (window.MiskatNative?.exitApp) {
+                      window.MiskatNative.exitApp();
+                      return;
+                    }
                     const capApp = (
                       window as unknown as {
                         Capacitor?: { Plugins?: { App?: { exitApp?: () => void } } };

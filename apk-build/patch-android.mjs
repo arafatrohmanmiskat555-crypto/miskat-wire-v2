@@ -29,9 +29,12 @@ if (fs.existsSync(manifestPath)) {
   const permissions = [
     'android.permission.INTERNET',
     'android.permission.ACCESS_NETWORK_STATE',
+    'android.permission.CHANGE_NETWORK_STATE',
     'android.permission.CAMERA',
     'android.permission.RECORD_AUDIO',
     'android.permission.MODIFY_AUDIO_SETTINGS',
+    'android.permission.BLUETOOTH',
+    'android.permission.BLUETOOTH_CONNECT',
     'android.permission.VIBRATE',
     'android.permission.WAKE_LOCK',
     'android.permission.POST_NOTIFICATIONS',
@@ -51,11 +54,27 @@ if (fs.existsSync(manifestPath)) {
     xml = xml.replace('<application', `${permLines}\n\n    <application`);
   }
 
-  // Enable PiP & lock-screen display on MainActivity
-  if (!xml.includes('android:supportsPictureInPicture=')) {
+  // Enable PiP, lock-screen display, singleTask & non-restarting configChanges on MainActivity
+  // Guard each attribute individually so Capacitor's existing attributes are never duplicated.
+  const mainActivityAttrs = [
+    ['android:launchMode=', 'android:launchMode="singleTask"'],
+    ['android:supportsPictureInPicture=', 'android:supportsPictureInPicture="true"'],
+    ['android:resizeableActivity=', 'android:resizeableActivity="true"'],
+    ['android:showWhenLocked=', 'android:showWhenLocked="true"'],
+    ['android:turnScreenOn=', 'android:turnScreenOn="true"'],
+    [
+      'android:configChanges=',
+      'android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"',
+    ],
+  ];
+  const extraAttrs = mainActivityAttrs
+    .filter(([key]) => !xml.includes(key))
+    .map(([, attr]) => `            ${attr}`)
+    .join('\n');
+  if (extraAttrs) {
     xml = xml.replace(
       /android:name="\.MainActivity"/,
-      'android:name=".MainActivity"\n            android:supportsPictureInPicture="true"\n            android:resizeableActivity="true"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"',
+      `android:name=".MainActivity"\n${extraAttrs}`,
     );
   }
 
@@ -128,11 +147,11 @@ if (hasValidGoogleServices) {
   console.log('No valid google-services.json found; skipping Google Services plugin so build stays green');
 }
 
-// 5. Bump Android versionCode & versionName so every new APK clearly installs as NEW version (v2.0.x)
+// 5. Bump Android versionCode & versionName to Version 3.0 (always strictly higher than v2)
 if (fs.existsSync(appGradlePath)) {
   const runNum = Math.max(1, Number(process.env.GITHUB_RUN_NUMBER || process.env.BUILD_NUMBER || 1));
-  const versionCode = 20 + runNum;
-  const versionName = `2.0.${runNum}`;
+  const versionCode = 300 + runNum;
+  const versionName = '3.0';
   let appGradle = fs.readFileSync(appGradlePath, 'utf8');
   appGradle = appGradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
   appGradle = appGradle.replace(/versionName\s+"[^"]+"/, `versionName "${versionName}"`);

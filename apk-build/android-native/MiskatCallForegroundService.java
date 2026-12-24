@@ -1,16 +1,19 @@
 package com.miskatwire.chat;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 
 public class MiskatCallForegroundService extends Service {
     public static final String CHANNEL_ID = "mw_ongoing_call";
@@ -51,14 +54,22 @@ public class MiskatCallForegroundService extends Service {
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-                if ("video".equals(callType)) {
+                int fgsType = 0;
+                boolean hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED;
+                boolean hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED;
+                if (hasMic) {
+                    fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                }
+                if ("video".equals(callType) && hasCam) {
                     fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL;
+                if (fgsType != 0) {
+                    startForeground(NOTIFICATION_ID, notification, fgsType);
+                } else {
+                    startForeground(NOTIFICATION_ID, notification);
                 }
-                startForeground(NOTIFICATION_ID, notification, fgsType);
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
@@ -96,7 +107,11 @@ public class MiskatCallForegroundService extends Service {
     public void onDestroy() {
         super.onDestroy();
         try {
-            stopForeground(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
         } catch (Exception ignored) {
         }
     }
